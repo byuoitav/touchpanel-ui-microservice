@@ -11,6 +11,7 @@ class VolumeSlider {
             value: 50,
             muteText: "Mute",
             id: null,
+            unmuteOnChange: true,
             ...options
         };
 
@@ -50,7 +51,9 @@ class VolumeSlider {
             if (typeof this.options.onChange === "function") {
                 this.options.onChange(finalVal);
             }
-            this.setMuted(false);
+            if (this.options.unmuteOnChange) {
+                this.setMuted(false);
+            }
         });
     }
 

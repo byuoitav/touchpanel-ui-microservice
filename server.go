@@ -88,6 +88,11 @@ func main() {
 			c.String(http.StatusBadRequest, err.Error())
 			return
 		}
+		// Deliver audio settings to this server's browsers immediately, including
+		// when the event hub does not echo events back to their sender.
+		if socket.IsAudioUIEvent(event) {
+			socket.H.WriteToSockets(event)
+		}
 		messenger.SendEvent(event)
 		logger.Debug("sent event from UI", "event", event)
 		c.String(http.StatusOK, "success")

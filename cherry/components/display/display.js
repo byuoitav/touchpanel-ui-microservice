@@ -126,7 +126,8 @@ window.components.display = {
     const MasterVolume = new VolumeSliderClass(document.querySelector('.volume-control-container'), {
       title: "Master Display Volume",
       id: "master",
-      value: 30,
+      value: window.DataService.panel.preset.masterVolume,
+      unmuteOnChange: false,
       onChange: (val) => {
         console.log("Master volume changed to:", val);
         window.CommandService.setMasterVolume(val, window.DataService.panel.preset);
@@ -134,7 +135,6 @@ window.components.display = {
         const masterVolume = window.components.audioControl.sliders.find(slider => slider.options.id === "master");
         if (masterVolume) {
           masterVolume.setValue(val, false);
-          masterVolume.setMuted(false);
         }
       },
       muteFunction: () => {
@@ -156,6 +156,7 @@ window.components.display = {
       },
     });
     this.masterVolume = MasterVolume;
+    MasterVolume.setMuted(window.DataService.panel.preset.masterMute);
   },
 
   addOutputInputListeners: function () {

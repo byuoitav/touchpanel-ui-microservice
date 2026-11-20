@@ -175,8 +175,7 @@ class CommandService {
     const body = {
       audioDevices: preset.audioDevices.map(a => ({
         name: a.name,
-        volume: Math.round(a.mixlevel * (v / 100)),
-        muted: a.mixmute
+        volume: Math.round(a.mixlevel * (v / 100))
       }))
     };
 
@@ -240,7 +239,10 @@ class CommandService {
     audioDevice.mixmute = m;
 
     const body = {
-      audioDevices: [{ name: audioDevice.name, muted: m }]
+      audioDevices: [{
+        name: audioDevice.name,
+        muted: m || (Boolean(preset.masterMute) && preset.audioDevices.some(a => a.name === audioDevice.name))
+      }]
     };
 
     const result = await this.put(body);
@@ -294,6 +296,7 @@ class CommandService {
     }
 
     const success = await this.executeRequests(requests, 1, 20 * 1000);
+    if (success) this.publishAudioReset(preset);
     if (cameraPresetUrls.length) {
       this.executeStartupCameraPresets(preset, cameraPresetUrls)
         .then(cameraSuccess => {
@@ -362,7 +365,21 @@ class CommandService {
       }
     }
 
-    return await this.executeRequests(requests, 1, 20 * 1000);
+    const success = await this.executeRequests(requests, 1, 20 * 1000);
+    if (success) this.publishAudioReset(preset);
+    return success;
+  }
+
+  publishAudioReset(preset) {
+    preset.masterVolume = 30;
+    preset.masterMute = false;
+    this.sendEvent("master-volume", 30, preset);
+    this.sendEvent("master-mute", false, preset);
+    for (const device of preset.audioDevices) {
+      device.mixlevel = 100;
+      device.mixmute = false;
+      this.sendEvent("mix-level", 100, preset, device);
+    }
   }
 
   async stopRecording() {
@@ -427,10 +444,14 @@ class CommandService {
     event.Timestamp = new Date();
     event.EventTags = ["ui-communication"];
     event.AffectedRoom = new BasicRoomInfo(`${APIService.building}-${APIService.roomName}`);
-    event.TargetDevice = new BasicDeviceInfo(`${APIService.building}-${APIService.roomName}-${preset.name}`);
+    event.TargetDevice = new BasicDeviceInfo(`${APIService.building}-${APIService.roomName}-${audioDevice ? audioDevice.name : preset.name}`);
     event.Key = key;
     event.Value = String(value);
     event.Data = preset.name;
+    if (key === "master-mute") {
+      // Tell the mute service exactly which outputs this preset controls.
+      event.Data = { preset: preset.name, audioDevices: preset.audioDevices.map(a => a.name) };
+    }
     this.api.sendEvent(event);
   }
 

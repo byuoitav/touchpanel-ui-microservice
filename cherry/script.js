@@ -57,7 +57,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
                 await window.themeService.fetchTheme();
 
-                window.SocketService = new SocketService();
+                window.SocketService.connect();
             });
         });
     }
