@@ -30,20 +30,61 @@ function setup() {
   return { command, preset, devices, events, requests, context };
 }
 
-test('master and display sliders omit mute state even when cached state is stale', async () => {
+test('master slider omits mute state when master mute is off even when an output is muted', async () => {
+  const { command, preset, devices, events, requests } = setup();
+  await command.setMasterVolume(50, preset);
+  assert.deepEqual(requests, [
+    { audioDevices: [{ name: 'D1', volume: 40 }, { name: 'D2', volume: 30 }] }
+  ]);
+  assert.equal(preset.masterMute, false);
+  assert.equal(devices[1].muted, true);
+  assert.deepEqual(events.map(e => e.Key), ['master-volume']);
+});
+
+test('master slider releases master mute once and preserves individual mix mutes', async () => {
+  const { command, preset, devices, events, requests } = setup();
+  preset.masterMute = true;
+  devices[1].mixmute = true;
+  await command.setMasterVolume(50, preset);
+  assert.deepEqual(requests, [
+    { audioDevices: [{ name: 'D1', volume: 40, muted: false }, { name: 'D2', volume: 30, muted: true }] }
+  ]);
+  assert.equal(preset.masterMute, false);
+  assert.equal(devices[1].mixmute, true);
+  assert.deepEqual(events.map(e => [e.Key, e.Value, e.Data]), [
+    ['master-volume', '50', 'Displays'],
+    ['master-mute', 'false', { preset: 'Displays', audioDevices: ['D1', 'D2'] }]
+  ]);
+
+  await command.setMasterVolume(60, preset);
+  assert.deepEqual(requests[1], {
+    audioDevices: [{ name: 'D1', volume: 48 }, { name: 'D2', volume: 36 }]
+  });
+  assert.equal(events.filter(e => e.Key === 'master-mute').length, 1);
+});
+
+test('failed master slider request retains master mute and restores volume without publishing', async () => {
+  const { command, preset, events } = setup();
+  preset.masterMute = true;
+  command.put = async () => null;
+  assert.equal(await command.setMasterVolume(75, preset), false);
+  assert.equal(preset.masterVolume, 50);
+  assert.equal(preset.masterMute, true);
+  assert.deepEqual(events, []);
+});
+
+test('individual display mix sliders omit mute state regardless of master mute', async () => {
   for (const masterMute of [true, false]) {
     const { command, preset, devices, events, requests } = setup();
     preset.masterMute = masterMute;
-    await command.setMasterVolume(50, preset);
     await command.setMixLevel(70, devices[1], preset);
     assert.deepEqual(requests, [
-      { audioDevices: [{ name: 'D1', volume: 40 }, { name: 'D2', volume: 30 }] },
       { audioDevices: [{ name: 'D2', volume: 35 }] }
     ]);
     assert.equal(preset.masterMute, masterMute);
     assert.equal(devices[0].muted, false);
     assert.equal(devices[1].muted, true);
-    assert.deepEqual(events.map(e => e.Key), ['master-volume', 'mix-level']);
+    assert.deepEqual(events.map(e => e.Key), ['mix-level']);
   }
 });
 

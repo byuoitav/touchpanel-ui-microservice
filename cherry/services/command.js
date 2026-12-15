@@ -170,18 +170,25 @@ class CommandService {
   async setMasterVolume(v, preset) {
     console.log("Changing master volume to", v, "for preset", preset);
     const prev = preset.masterVolume;
+    const unmuteMaster = Boolean(preset.masterMute);
     preset.masterVolume = v;
 
     const body = {
       audioDevices: preset.audioDevices.map(a => ({
         name: a.name,
-        volume: Math.round(a.mixlevel * (v / 100))
+        volume: Math.round(a.mixlevel * (v / 100)),
+        // Release master mute on a slider gesture, preserving individual mix mutes.
+        ...(unmuteMaster ? { muted: Boolean(a.mixmute) } : {})
       }))
     };
 
     const result = await this.put(body);
     if (result !== null) {
       this.sendEvent("master-volume", v, preset);
+      if (unmuteMaster) {
+        preset.masterMute = false;
+        this.sendEvent("master-mute", false, preset);
+      }
       return true;
     } else {
       preset.masterVolume = prev;

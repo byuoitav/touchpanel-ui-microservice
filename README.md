@@ -6,7 +6,7 @@ A microservice for the touchpanel UI containing both Blueberry and Cherry. Blueb
 
 ## Audio mute behavior (Cherry)
 
-Master and display volume sliders send volume-only requests and preserve mute state. Mute buttons send explicit mute requests. Independent microphone sliders retain their explicit unmute behavior.
+Moving either master display volume slider releases master mute if it is on, sending volume and mute together while preserving individual mix mutes. When master mute is off, master sliders send volume-only requests so outputs muted by auto-mute stay muted. Individual display mix sliders remain volume-only. Mute buttons send explicit mute requests. Independent microphone sliders retain their explicit unmute behavior.
 
 Successful master mute commands publish `master-mute` with `data: {preset, audioDevices}` so the mute service can respect the preset's scope. Individual `mix-mute` events target the actual audio device and retain the preset name in `data`. The UI accepts both scoped and legacy master events for synchronization.
 

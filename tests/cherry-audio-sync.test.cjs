@@ -120,7 +120,16 @@ test('a CP command updates other CPs and browsers through the actual serialized 
     assert.equal(b.audioMaster.muted, true);
     assert.equal(b.deviceSliders[0].value, 60);
   }
-  assert.equal(writes, 3);
+  await command.setMasterVolume(80, preset);
+  for (const b of browsers) {
+    assert.equal(b.data.panel.preset.masterMute, false);
+    assert.equal(b.displayMaster.muted, false);
+    assert.equal(b.audioMaster.muted, false);
+    assert.equal(b.displayMaster.value, 80);
+    assert.equal(b.audioMaster.value, 80);
+  }
+  assert.equal(published.filter(e => e.key === 'master-mute' && e.value === 'false').length, 1);
+  assert.equal(writes, 4);
   assert.deepEqual(published[0]['event-tags'], ['ui-communication']);
   assert.equal(published[0]['target-device'].deviceID, 'ITB-1108-Displays');
   assert.equal(published[0]['affected-room'].roomID, 'ITB-1108');
