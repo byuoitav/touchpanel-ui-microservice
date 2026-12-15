@@ -20,15 +20,19 @@ document.addEventListener("UILoaded", () => {
 
 
 
-    // Clicking tabs moves to the right view
-    document.querySelectorAll('.tab').forEach((tab, index) => {
+    const getVisibleTabs = () => Array.from(document.querySelectorAll('.tab')).filter(
+        tab => !tab.classList.contains('hidden')
+    );
+
+    // Clicking tabs moves to the matching visible view.
+    document.querySelectorAll('.tab').forEach(tab => {
         if (tab.classList.contains('hidden')) return; // skip hidden tabs
         console.log("tabs");
         tab.addEventListener('click', () => {
             window.CommandService.buttonPress(`clicked ${tab.textContent} tab`, {});
-            currentView = index;
+            currentView = getVisibleTabs().indexOf(tab);
             setViewPosition();
-            updateActiveTab(index);
+            updateActiveTab(currentView);
         });
     });
 
@@ -39,12 +43,11 @@ document.addEventListener("UILoaded", () => {
     }
 
     function updateActiveTab(index) {
-        document.querySelectorAll('.tab').forEach((tab, i) => {
-            if (tab.classList.contains('hidden')) return; // skip hidden tabs
+        const visibleTabs = getVisibleTabs();
+        document.querySelectorAll('.tab').forEach(tab => tab.classList.remove('active-tab'));
+        visibleTabs.forEach((tab, i) => {
             if (i === index) {
                 tab.classList.add('active-tab');
-            } else {
-                tab.classList.remove('active-tab');
             }
         });
     }

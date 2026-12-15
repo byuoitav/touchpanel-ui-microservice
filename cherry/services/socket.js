@@ -2,22 +2,89 @@ class SocketService extends EventTarget {
   constructor() {
     super();
     this.screenoff = false;
-    this.ws = new WebSocket("ws://" + window.location.host + "/websocket");
+    this.audioSettings = new Map();
+    this.pendingAudio = new Map();
+    this.reconnectTimer = null;
+    this.syncingAudio = false;
+    this.connect();
+  }
+
+  connect() {
+    if (this.ws && this.ws.readyState < 2) return;
+    clearTimeout(this.reconnectTimer);
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = this.ws = new WebSocket(`${protocol}//${window.location.host}/websocket`);
     console.log("Connecting to websocket...", this.ws);
 
-    this.ws.onopen = () => {
+    ws.onopen = () => {
       console.log("WebSocket connected");
       this.dispatchEvent(new CustomEvent("open"));
+      this.resyncAudio();
     };
 
-    this.ws.onclose = () => {
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
       console.log("WebSocket closed");
       this.dispatchEvent(new CustomEvent("close"));
-    }; 
+      this.reconnectTimer = setTimeout(() => this.connect(), 2000);
+    };
+    ws.onerror = () => ws.close();
 
-    this.ws.onmessage = (msg) => {
+    ws.onmessage = (msg) => {
       this.handleMessage(msg.data);
     };
+  }
+
+  isAudioSetting(event) {
+    return ["master-volume", "master-mute", "mix-level", "mix-mute"].includes(event.key);
+  }
+
+  acceptAudioEvent(event) {
+    const setting = this.isAudioSetting(event);
+    if (!setting && !["volume", "muted"].includes(event.key)) return false;
+    const key = `${event.key}:${event["target-device"]?.deviceID}`;
+    if (setting) {
+      const previous = this.audioSettings.get(key);
+      if (previous?.timestamp && event.timestamp && Date.parse(event.timestamp) <= Date.parse(previous.timestamp)) return true;
+      this.audioSettings.delete(key);
+      this.audioSettings.set(key, event);
+    }
+    if (!window.DataService?.panel || this.syncingAudio) {
+      this.pendingAudio.delete(key);
+      this.pendingAudio.set(key, event);
+    } else {
+      window.DataService.update(event);
+    }
+    return true;
+  }
+
+  restoreAudioState() {
+    if (!window.DataService?.panel) return;
+    for (const event of this.audioSettings.values()) window.DataService.update(event);
+    for (const event of this.pendingAudio.values()) window.DataService.update(event);
+    this.pendingAudio.clear();
+    // Recover mix ratios from current physical volumes, then restore explicit
+    // mix choices (also needed when master volume is zero).
+    for (const preset of window.DataService.presets) window.DataService.updateMixLevels(preset);
+    for (const event of this.audioSettings.values()) {
+      if (event.key === "mix-level") window.DataService.update(event);
+    }
+    for (const device of window.DataService.audioDevices) window.DataService.updateAudioSliderVolumeState(device);
+  }
+
+  async resyncAudio() {
+    if (!window.DataService?.panel || this.syncingAudio) return;
+    this.syncingAudio = true;
+    try {
+      const status = await window.APIService.refreshRoomStatus(15000);
+      window.DataService.applyAudioStatus(status);
+    } catch (err) {
+      console.error("Unable to refresh audio state after reconnect", err);
+    } finally {
+      this.syncingAudio = false;
+      this.restoreAudioState();
+    }
   }
 
   send(data) {
@@ -45,8 +112,22 @@ class SocketService extends EventTarget {
         if (typeof data === "string") {
           try { data = JSON.parse(data); } catch (_) { }
         }
-        if (data.key && !data.key.includes("Error")) {
-          window.DataService.update(data);
+        if (data.key === "audio-state") {
+          const wasSyncing = this.syncingAudio;
+          this.syncingAudio = true;
+          this.audioSettings.clear();
+          for (const [key, event] of this.pendingAudio) {
+            if (this.isAudioSetting(event)) this.pendingAudio.delete(key);
+          }
+          for (const event of data.data || []) this.acceptAudioEvent(event);
+          this.syncingAudio = wasSyncing;
+          if (!wasSyncing) this.restoreAudioState();
+        } else if (data.key && !data.key.includes("Error")) {
+          if (data.key === "power" && data.value === "standby") {
+            this.audioSettings.clear();
+            this.pendingAudio.clear();
+          }
+          if (!this.acceptAudioEvent(data)) window.DataService?.update(data);
         } 
       }
     } catch (err) {
@@ -133,6 +214,27 @@ class Event {
 
     hasTag(tag) {
         return this.EventTags.includes(tag);
+    }
+
+    toJSON() {
+        return {
+            "generating-system": this.GeneratingSystem,
+            timestamp: this.Timestamp,
+            "event-tags": this.EventTags,
+            "target-device": {
+                buildingID: this.TargetDevice.BuildingID,
+                roomID: this.TargetDevice.RoomID,
+                deviceID: this.TargetDevice.DeviceID
+            },
+            "affected-room": {
+                buildingID: this.AffectedRoom.BuildingID,
+                roomID: this.AffectedRoom.RoomID
+            },
+            key: this.Key,
+            value: this.Value,
+            user: this.User,
+            data: this.Data
+        };
     }
 }
 

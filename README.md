@@ -4,6 +4,18 @@
 
 A microservice for the touchpanel UI containing both Blueberry and Cherry. Blueberry and Cherry are the interfaces written in Angular. Provides room control for AV devices and camera control through a touch screen display on a raspberry pi. Angular specific testing information can be found in the `README.md` in `/cherry`. Docs for setting up the Touch Panel on a local machine for development work in `SetUpLocalTP.md`.
 
+## Audio mute behavior (Cherry)
+
+Moving either master display volume slider releases master mute if it is on, sending volume and mute together while preserving individual mix mutes. When master mute is off, master sliders send volume-only requests so outputs muted by auto-mute stay muted. Individual display mix sliders remain volume-only. Mute buttons send explicit mute requests. Independent microphone sliders retain their explicit unmute behavior.
+
+Successful master mute commands publish `master-mute` with `data: {preset, audioDevices}` so the mute service can respect the preset's scope. Individual `mix-mute` events target the actual audio device and retain the preset name in `data`. The UI accepts both scoped and legacy master events for synchronization.
+
+Volume and mute events update every matching visible control, including other browsers connected to the same UI server. Room events synchronize CPs; presets controlling the same outputs or linked with `volumeMatches` share master settings. Rendering received settings does not send commands back to the devices.
+
+Each UI server retains the latest master and mix settings in memory and sends them to newly connected browsers over WebSocket. Settings received during initial loading are buffered. Initial sliders use actual room status instead of a fixed value of 30, and disconnected sockets reconnect and refresh hardware status before applying newer events. Power-off clears retained session settings. Server restarts lose UI-only mix/intent history; new pages then infer initial master volume from the loudest configured output and read physical mute states from the AV API.
+
+Deploy the UI server changes on each CP with the matching mute-service event handling and AV API volume-only fix, then reload the panels. Run the Cherry audio regression tests with `node --test tests/cherry-audio-mute.test.cjs tests/cherry-audio-sync.test.cjs`. Server snapshot and event-format tests run with `go test ./socket` (with `SYSTEM_ID` set).
+
 ## Endpoints
 
 ### Status

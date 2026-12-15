@@ -1,6 +1,15 @@
 window.TOUCHPANEL_STATE = "OFF"
 // Block power-on interactions while a power-off sequence is running
 window.POWERING_OFF = false;
+window.POWERING_ON = false;
+window.POWER_ON_ATTEMPT_ID = 0;
+window.POWER_ON_RECOVERY_CHECK_UNTIL = 0;
+
+const POWER_ON_TIMEOUT_MS = 120 * 1000;
+const POWER_ON_STATUS_TIMEOUT_MS = 5 * 1000;
+const POWER_ON_RECOVERY_STATUS_TIMEOUT_MS = 10 * 1000;
+const POWER_ON_RECOVERY_CHECK_WINDOW_MS = 2 * 60 * 1000;
+const DATA_SERVICE_READY_TIMEOUT_MS = 10 * 1000;
 
 document.addEventListener('DOMContentLoaded', async () => {
     window.themeService = new ThemeService();
@@ -27,7 +36,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
             if ((display.power || "").toLowerCase() === "on") {
                 window.DataService.addEventListener('loaded', async () => {
-                    await powerOnUI(true);
+                    await startPowerOnAttempt(true);
                 }, { once: true });
                 break;
             }
@@ -39,20 +48,172 @@ document.addEventListener('DOMContentLoaded', async () => {
         window._startingScreenListenerAdded = true;
 
         window.components.startingScreen.addEventListener('starting', async () => {
-            console.log("Starting screen clicked, powering on...");
-            // Log the very first user interaction when powering on
-            if (window.CommandService && typeof window.CommandService.buttonPress === "function") {
-                window.CommandService.buttonPress('clicked starting screen to power on', {});
-            }
+            await startPowerOnAttempt(false, async () => {
+                console.log("Starting screen clicked, powering on...");
+                // Log the very first user interaction when powering on
+                if (window.CommandService && typeof window.CommandService.buttonPress === "function") {
+                    window.CommandService.buttonPress('clicked starting screen to power on', {});
+                }
 
-            await window.themeService.fetchTheme();
+                await window.themeService.fetchTheme();
 
-            window.SocketService = new SocketService();
-            await powerOnUI();
-
+                window.SocketService.connect();
+            });
         });
     }
 });
+
+async function startPowerOnAttempt(skipPowerCommand = false, beforePowerOn = null) {
+    if (window.TOUCHPANEL_STATE === "ON") return;
+    if (window.POWERING_ON || window.POWERING_OFF) return;
+
+    const attemptId = ++window.POWER_ON_ATTEMPT_ID;
+    window.POWERING_ON = true;
+    showPoweringOnScreen();
+
+    try {
+        await withPowerOnTimeout((async () => {
+            if (beforePowerOn) {
+                await beforePowerOn();
+                assertPowerOnAttemptCurrent(attemptId);
+            }
+
+            let effectiveSkipPowerCommand = skipPowerCommand;
+            if (!effectiveSkipPowerCommand && shouldCheckPowerOnRecovery()) {
+                effectiveSkipPowerCommand = await refreshAndCheckRoomPoweredOn(POWER_ON_RECOVERY_STATUS_TIMEOUT_MS);
+                if (effectiveSkipPowerCommand) {
+                    console.info("Room already reports powered on; loading UI without sending another power command");
+                }
+                assertPowerOnAttemptCurrent(attemptId);
+            }
+
+            await powerOnUI(effectiveSkipPowerCommand, attemptId);
+        })(), POWER_ON_TIMEOUT_MS);
+    } catch (err) {
+        console.error("Power on attempt failed", err);
+        const recovered = await recoverPowerOnAttempt(attemptId);
+        if (!recovered) {
+            resetPowerOnAttempt(attemptId);
+        }
+    } finally {
+        if (isPowerOnAttemptCurrent(attemptId)) {
+            window.POWERING_ON = false;
+        }
+    }
+}
+
+function shouldCheckPowerOnRecovery() {
+    return Date.now() < window.POWER_ON_RECOVERY_CHECK_UNTIL;
+}
+
+function currentPresetHasPoweredOnDisplay() {
+    const presetDisplays = window.DataService?.panel?.preset?.displays || [];
+    const statusDisplays = APIService.room?.status?.displays || [];
+    const presetDisplayNames = presetDisplays.map(display => display.name);
+
+    return statusDisplays.some(display => {
+        return presetDisplayNames.includes(display.name) && (display.power || "").toLowerCase() === "on";
+    });
+}
+
+async function refreshAndCheckRoomPoweredOn(timeoutMs) {
+    if (!window.APIService || !window.DataService) return false;
+
+    try {
+        await window.APIService.refreshRoomStatus(timeoutMs);
+        window.DataService.rebuildFromStatus();
+        return currentPresetHasPoweredOnDisplay();
+    } catch (err) {
+        console.warn("Unable to confirm room power state after power-on attempt", err);
+        return false;
+    }
+}
+
+async function recoverPowerOnAttempt(attemptId) {
+    if (!isPowerOnAttemptCurrent(attemptId)) return true;
+
+    const poweredOn = await refreshAndCheckRoomPoweredOn(POWER_ON_RECOVERY_STATUS_TIMEOUT_MS);
+    if (!poweredOn) return false;
+
+    const recoveryAttemptId = ++window.POWER_ON_ATTEMPT_ID;
+    window.POWERING_ON = true;
+
+    try {
+        console.info("Power-on attempt failed or timed out, but room reports on; loading UI");
+        await powerOnUI(true, recoveryAttemptId);
+        return true;
+    } catch (err) {
+        console.error("Failed to recover powered-on UI after timeout", err);
+        resetPowerOnAttempt(recoveryAttemptId);
+        return true;
+    }
+}
+
+async function withPowerOnTimeout(promise, timeoutMs) {
+    let timeout;
+    const timeoutPromise = new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("Power on timed out")), timeoutMs);
+    });
+
+    try {
+        return await Promise.race([promise, timeoutPromise]);
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+async function withTimeout(promise, timeoutMs, message) {
+    let timeout;
+    const timeoutPromise = new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error(message)), timeoutMs);
+    });
+
+    try {
+        return await Promise.race([promise, timeoutPromise]);
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+function isPowerOnAttemptCurrent(attemptId) {
+    return attemptId === window.POWER_ON_ATTEMPT_ID;
+}
+
+function assertPowerOnAttemptCurrent(attemptId) {
+    if (!isPowerOnAttemptCurrent(attemptId)) {
+        throw new Error("Power on attempt was superseded");
+    }
+}
+
+function resetPowerOnAttempt(attemptId) {
+    if (attemptId !== window.POWER_ON_ATTEMPT_ID) return;
+
+    window.POWER_ON_ATTEMPT_ID++;
+    window.POWERING_ON = false;
+    window.TOUCHPANEL_STATE = "OFF";
+    window.POWER_ON_RECOVERY_CHECK_UNTIL = Date.now() + POWER_ON_RECOVERY_CHECK_WINDOW_MS;
+
+    removeComponentAssets();
+    removeZPattern();
+
+    const startingScreen = document.querySelector('.starting-screen');
+    if (startingScreen) startingScreen.classList.remove('hidden');
+
+    if (window.components?.startingScreen) {
+        window.components.startingScreen.resetToLoadedScreen();
+    }
+
+    createZPattern();
+}
+
+function showPoweringOnScreen() {
+    const startingScreen = document.querySelector('.starting-screen');
+    if (startingScreen) startingScreen.classList.remove('hidden');
+
+    if (window.components?.startingScreen) {
+        window.components.startingScreen.showPoweringOn();
+    }
+}
 
 async function loadComponent(componentName, divQuerySelector = `.component-container`) {
     console.log(`Loading component: ${componentName} into ${divQuerySelector}`);
@@ -114,24 +275,40 @@ async function waitForDataServiceReady() {
     if (ready()) return;
 
     // Prefer the DataService 'loaded' event when available; otherwise poll briefly.
-    await new Promise((resolve) => {
-        if (window.DataService && typeof window.DataService.addEventListener === "function") {
-            const onLoaded = () => {
-                if (ready()) {
-                    window.DataService.removeEventListener('loaded', onLoaded);
-                    resolve();
-                }
-            };
-            window.DataService.addEventListener('loaded', onLoaded, { once: true });
-        } else {
-            const interval = setInterval(() => {
+    let interval;
+    let onLoaded;
+
+    try {
+        await withTimeout(new Promise((resolve) => {
+            interval = setInterval(() => {
                 if (ready()) {
                     clearInterval(interval);
+                    interval = null;
                     resolve();
                 }
             }, 50);
+
+            onLoaded = () => {
+                if (ready()) {
+                    clearInterval(interval);
+                    interval = null;
+                    if (window.DataService && typeof window.DataService.removeEventListener === "function") {
+                        window.DataService.removeEventListener('loaded', onLoaded);
+                    }
+                    resolve();
+                }
+            };
+
+            if (window.DataService && typeof window.DataService.addEventListener === "function") {
+                window.DataService.addEventListener('loaded', onLoaded, { once: true });
+            }
+        }), DATA_SERVICE_READY_TIMEOUT_MS, "DataService was not ready in time");
+    } finally {
+        if (interval) clearInterval(interval);
+        if (window.DataService && onLoaded && typeof window.DataService.removeEventListener === "function") {
+            window.DataService.removeEventListener('loaded', onLoaded);
         }
-    });
+    }
 }
 
 function loadSvg(id, path) {
@@ -152,13 +329,19 @@ function loadSvg(id, path) {
             return response.text();
         })
         .then(svg => {
-            document.getElementById(id).innerHTML = svg;
+            const el = document.getElementById(id);
+            if (!el) return;
+            el.innerHTML = svg;
         })
         .catch(() => {
             // On any other fetch error, fall back to blank.svg
             fetch('assets/blank.svg')
                 .then(blankRes => blankRes.text())
-                .then(svg => { document.getElementById(id).innerHTML = svg; });
+                .then(svg => {
+                    const el = document.getElementById(id);
+                    if (!el) return;
+                    el.innerHTML = svg;
+                });
         });
 }
 
@@ -225,26 +408,41 @@ const onPowerButtonClick = () => {
     handlePowerOffClick();
 };
 
-async function powerOnUI(skipPowerCommand = false) {
+async function powerOnUI(skipPowerCommand = false, attemptId = window.POWER_ON_ATTEMPT_ID) {
     if (window.TOUCHPANEL_STATE === "ON") { return; }
     if (window.POWERING_OFF) { return; }
-    window.TOUCHPANEL_STATE = "ON";
     console.log("Powering on UI");
 
     await waitForDataServiceReady();
+    assertPowerOnAttemptCurrent(attemptId);
 
     if (!skipPowerCommand) {
-        await window.CommandService.powerOnDefault(window.DataService.panel.preset);
-        await window.APIService.refreshRoomStatus();
-        window.DataService.rebuildFromStatus();
+        const success = await window.CommandService.powerOnDefault(window.DataService.panel.preset);
+        assertPowerOnAttemptCurrent(attemptId);
+
+        if (!success) {
+            throw new Error("Power on command failed");
+        }
+
+        try {
+            await window.APIService.refreshRoomStatus(POWER_ON_STATUS_TIMEOUT_MS);
+            assertPowerOnAttemptCurrent(attemptId);
+            window.DataService.rebuildFromStatus();
+        } catch (err) {
+            console.warn("Room status refresh failed after power on", err);
+            assertPowerOnAttemptCurrent(attemptId);
+        }
     }
     removeZPattern();
     currentComponent = 'display';
     await loadComponent(currentComponent, `.display-component`);
+    assertPowerOnAttemptCurrent(attemptId);
     await loadComponent('audioControl', `.audio-control-component`);
+    assertPowerOnAttemptCurrent(attemptId);
     isCameras = window.DataService.panel.preset.cameras.length > 0;
     if (isCameras) {
         await loadComponent('cameraControl', `.camera-control-component`);
+        assertPowerOnAttemptCurrent(attemptId);
     } else {
         console.log("No cameras in preset, skipping camera component load");
         // hide the camera-control-component and camera tab
@@ -261,6 +459,8 @@ async function powerOnUI(skipPowerCommand = false) {
 
     //remove the starting screen
     const startingScreen = document.querySelector('.starting-screen');
+    window.TOUCHPANEL_STATE = "ON";
+    window.POWERING_ON = false;
     document.dispatchEvent(new window.Event("UILoaded"));
     document.querySelector('.header').style.display = 'flex';
     startingScreen.classList.add('hidden');

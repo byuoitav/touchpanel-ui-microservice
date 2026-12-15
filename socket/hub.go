@@ -47,6 +47,7 @@ type hub struct {
 	unregister chan *Client
 
 	messenger *messenger.Messenger
+	audio     audioState
 }
 
 // SetMessenger .
@@ -120,6 +121,7 @@ func (h *hub) run() {
 			remoteAddr := client.conn.RemoteAddr()
 
 			h.clients[client] = true
+			client.send <- h.audio.snapshot()
 
 			color.Set(color.FgYellow, color.Bold)
 			log.Printf("New socket connection: %s", remoteAddr)
@@ -200,6 +202,9 @@ func (h *hub) run() {
 				}
 			}
 		case message := <-h.broadcast:
+			if event, ok := message.(events.Event); ok {
+				h.audio.remember(event)
+			}
 			for client := range h.clients {
 				select {
 				case client.send <- message:

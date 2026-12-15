@@ -170,19 +170,25 @@ class CommandService {
   async setMasterVolume(v, preset) {
     console.log("Changing master volume to", v, "for preset", preset);
     const prev = preset.masterVolume;
+    const unmuteMaster = Boolean(preset.masterMute);
     preset.masterVolume = v;
 
     const body = {
       audioDevices: preset.audioDevices.map(a => ({
         name: a.name,
         volume: Math.round(a.mixlevel * (v / 100)),
-        muted: a.mixmute
+        // Release master mute on a slider gesture, preserving individual mix mutes.
+        ...(unmuteMaster ? { muted: Boolean(a.mixmute) } : {})
       }))
     };
 
     const result = await this.put(body);
     if (result !== null) {
       this.sendEvent("master-volume", v, preset);
+      if (unmuteMaster) {
+        preset.masterMute = false;
+        this.sendEvent("master-mute", false, preset);
+      }
       return true;
     } else {
       preset.masterVolume = prev;
@@ -240,7 +246,10 @@ class CommandService {
     audioDevice.mixmute = m;
 
     const body = {
-      audioDevices: [{ name: audioDevice.name, muted: m }]
+      audioDevices: [{
+        name: audioDevice.name,
+        muted: m || (Boolean(preset.masterMute) && preset.audioDevices.some(a => a.name === audioDevice.name))
+      }]
     };
 
     const result = await this.put(body);
@@ -273,6 +282,7 @@ class CommandService {
     const requests = [
       new CommandRequest({ method: "PUT", url: APIService.apiurl, body })
     ];
+    const cameraPresetUrls = [];
 
     if (preset.commands.powerOn) {
       for (const cmd of preset.commands.powerOn) {
@@ -286,13 +296,56 @@ class CommandService {
     }
     if (preset.cameras) {
       for (const camera of preset.cameras) {
-        if (camera.presets[0].setPreset) {
-          requests.push(new CommandRequest({ method: "GET", url: camera.presets[0].setPreset }));
+        if (camera.presets[0]?.setPreset) {
+          cameraPresetUrls.push(camera.presets[0].setPreset);
         }
       }
     }
 
-    return await this.executeRequests(requests, 1, 20 * 1000);
+    const success = await this.executeRequests(requests, 1, 20 * 1000);
+    if (success) this.publishAudioReset(preset);
+    if (cameraPresetUrls.length) {
+      this.executeStartupCameraPresets(preset, cameraPresetUrls)
+        .then(cameraSuccess => {
+          if (!cameraSuccess) console.warn("One or more startup camera preset requests failed");
+        });
+    }
+
+    return success;
+  }
+
+  async executeStartupCameraPresets(preset, presetUrls) {
+    const controlKey = await this.getCameraControlKey(preset);
+    if (!controlKey) {
+      console.warn("Skipping startup camera preset recall because no control key was returned");
+      return false;
+    }
+
+    const requests = presetUrls.map(url => new CommandRequest({
+      method: "POST",
+      url: `${window.location.protocol}//${window.location.host}/camera-control`,
+      body: { url, code: controlKey }
+    }));
+
+    return this.executeRequests(requests, 1, 20 * 1000);
+  }
+
+  async getCameraControlKey(preset) {
+    const presetName = encodeURIComponent(preset.name);
+    const url = `${window.location.protocol}//${window.location.host}/control-key/${window.room}/${presetName}`;
+
+    try {
+      const response = await this.withTimeout(fetch(url), TIMEOUT);
+      if (!response.ok) {
+        throw new Error(`HTTP Status Error: ${response.status}`);
+      }
+
+      const data = await response.json();
+      return data["ControlKey"];
+    } catch (err) {
+      this.handleError("getCameraControlKey", err);
+      return "";
+    }
   }
 
   async powerOff(preset) {
@@ -319,7 +372,21 @@ class CommandService {
       }
     }
 
-    return await this.executeRequests(requests, 1, 20 * 1000);
+    const success = await this.executeRequests(requests, 1, 20 * 1000);
+    if (success) this.publishAudioReset(preset);
+    return success;
+  }
+
+  publishAudioReset(preset) {
+    preset.masterVolume = 30;
+    preset.masterMute = false;
+    this.sendEvent("master-volume", 30, preset);
+    this.sendEvent("master-mute", false, preset);
+    for (const device of preset.audioDevices) {
+      device.mixlevel = 100;
+      device.mixmute = false;
+      this.sendEvent("mix-level", 100, preset, device);
+    }
   }
 
   async stopRecording() {
@@ -384,10 +451,14 @@ class CommandService {
     event.Timestamp = new Date();
     event.EventTags = ["ui-communication"];
     event.AffectedRoom = new BasicRoomInfo(`${APIService.building}-${APIService.roomName}`);
-    event.TargetDevice = new BasicDeviceInfo(`${APIService.building}-${APIService.roomName}-${preset.name}`);
+    event.TargetDevice = new BasicDeviceInfo(`${APIService.building}-${APIService.roomName}-${audioDevice ? audioDevice.name : preset.name}`);
     event.Key = key;
     event.Value = String(value);
     event.Data = preset.name;
+    if (key === "master-mute") {
+      // Tell the mute service exactly which outputs this preset controls.
+      event.Data = { preset: preset.name, audioDevices: preset.audioDevices.map(a => a.name) };
+    }
     this.api.sendEvent(event);
   }
 
@@ -444,13 +515,33 @@ class CommandService {
 }
 
 const http = {
+  async parseResponse(response) {
+    const text = await response.text();
+    let data = null;
+
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch (err) {
+        if (response.ok) throw err;
+      }
+    }
+
+    if (!response.ok) {
+      const message = data?.error || data?.Error || text || `HTTP ${response.status}`;
+      throw new Error(message);
+    }
+
+    return data;
+  },
+
   async put(url, body, options) {
     const response = await fetch(url, {
       method: 'PUT',
       headers: options.headers,
       body: JSON.stringify(body)
     });
-    return response.json();
+    return this.parseResponse(response);
   },
 
   async request({ method, url, body }) {
@@ -459,7 +550,7 @@ const http = {
       headers: { 'Content-Type': 'application/json' },
       body: body ? JSON.stringify(body) : null
     });
-    return response.json();
+    return this.parseResponse(response);
   }
 };
 

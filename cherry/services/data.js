@@ -36,6 +36,7 @@ class DataService extends EventTarget {
             }, 30000);
         }
 
+        window.SocketService?.restoreAudioState();
         console.log("DataService initialized with inputs, outputs, presets, and panels.");
         // Emit loaded event after all async setup is done
         setTimeout(() => {
@@ -62,6 +63,7 @@ class DataService extends EventTarget {
                 this.panel.preset = currentPreset;
             }
         }
+        window.SocketService?.restoreAudioState();
     }
 
     createInputs() {
@@ -151,12 +153,45 @@ class DataService extends EventTarget {
                 }
             }
 
-            this.presets.push(new Preset(
+            const preset = new Preset(
                 p.name, p.icon, displays, audioDevices, inputs,
                 p.shareableDisplays, independentAudioDevices, audioTypes,
                 30, 30, p.commands, p.volumeMatches, p.cameras, p.recording, p.audioGroups
-            ));
+            );
+            this.initializePresetAudio(preset);
+            this.presets.push(preset);
         }
+    }
+
+    initializePresetAudio(preset) {
+        const levels = preset.audioDevices.map(a => a.volume).filter(v => Number.isFinite(v));
+        preset.masterVolume = levels.length ? Math.max(...levels) : 0;
+        preset.masterMute = preset.audioDevices.length > 0 && preset.audioDevices.every(a => a.muted);
+        this.updateMixLevels(preset);
+    }
+
+    updateMixLevels(preset) {
+        if (preset.masterVolume <= 0) return;
+        for (const device of preset.audioDevices) {
+            if (Number.isFinite(device.volume)) {
+                device.mixlevel = Math.min(100, Math.max(0, Math.round(device.volume * 100 / preset.masterVolume)));
+            }
+        }
+    }
+
+    applyAudioStatus(status) {
+        for (const state of status.audioDevices || []) {
+            const device = this.audioDevices.find(a => a.name === state.name);
+            if (!device) continue;
+            if (Number.isFinite(state.volume)) device.volume = state.volume;
+            if (typeof state.muted === "boolean") device.muted = state.muted;
+        }
+        for (const preset of this.presets) this.initializePresetAudio(preset);
+        for (const device of this.audioDevices) {
+            this.updateAudioSliderVolumeState(device);
+            this.updateAudioSliderMuteState(device.name, device.muted);
+        }
+        this.renderMasterAudio();
     }
 
     createPanels() {
@@ -225,6 +260,22 @@ class DataService extends EventTarget {
             case "master-mute":
                 this.updateMasterState(e.key, e.value, e.data);
                 break;
+            case "mix-mute": {
+                const deviceName = this.shortDeviceName(e["target-device"].deviceID);
+                const audioDevice = this.audioDevices.find(a => a.name === deviceName);
+                if (audioDevice) audioDevice.mixmute = e.value.toLowerCase() === "true";
+                break;
+            }
+            case "mix-level": {
+                const deviceName = this.shortDeviceName(e["target-device"].deviceID);
+                const audioDevice = this.audioDevices.find(a => a.name === deviceName);
+                const level = Number(e.value);
+                if (audioDevice && Number.isFinite(level)) {
+                    audioDevice.mixlevel = Math.min(100, Math.max(0, level));
+                    this.updateAudioSliderVolumeState(audioDevice);
+                }
+                break;
+            }
             case "preset-switch": {
                 const host = APIService.piHostname; 
                 // const host = window.APIService.piHostname;
@@ -283,7 +334,7 @@ class DataService extends EventTarget {
 
             // Update the UI power button state if the power state changes
             if (key === "power" && value == "standby") { handlePowerOffClick(true); }
-            if (key === "power" && value == "on") { powerOnUI(true); }
+            if (key === "power" && value == "on") { startPowerOnAttempt(true); }
             let device = this.displays.find(d => d.name === shortDeviceName || d.name === deviceName) ||
                 this.audioDevices.find(a => a.name === shortDeviceName || a.name === deviceName);
             if (device) {
@@ -314,7 +365,11 @@ class DataService extends EventTarget {
 
         } else if (key === "volume") {
             const audioDevice = this.audioDevices.find(a => a.name === shortDeviceName || a.name === deviceName);
-            if (audioDevice) audioDevice.volume = parseInt(value, 10);
+            const level = Number(value);
+            if (audioDevice && Number.isFinite(level)) {
+                audioDevice.volume = Math.min(100, Math.max(0, level));
+                this.updateAudioSliderVolumeState(audioDevice);
+            }
         }
     }
 
@@ -332,34 +387,45 @@ class DataService extends EventTarget {
         }
     }
 
+    updateAudioSliderVolumeState(device) {
+        const isMix = this.panel?.preset?.audioDevices.includes(device);
+        for (const slider of window.components?.audioControl?.sliders || []) {
+            if (slider.options?.id === device.name) {
+                slider.setValue(isMix ? device.mixlevel : device.volume, false);
+            }
+        }
+    }
+
+    renderMasterAudio() {
+        const preset = this.panel?.preset;
+        if (!preset) return;
+        const sliders = [window.components?.display?.masterVolume,
+            ...(window.components?.audioControl?.sliders || []).filter(s => s.options?.id === "master")];
+        for (const slider of sliders) {
+            slider?.setValue(preset.masterVolume, false);
+            slider?.setMuted(preset.masterMute);
+        }
+    }
+
     updateMasterState(key, value, data) {
+        const presetName = typeof data === "string" ? data : data?.preset;
+        const source = this.presets.find(p => p.name === presetName);
+        const outputs = data?.audioDevices || source?.audioDevices.map(a => a.name) || [];
         for (const p of this.presets) {
-            if (p.name === data || (p.volumeMatches && p.volumeMatches.includes(data))) {
+            const sameOutputs = outputs.length > 0 && p.audioDevices.length === outputs.length &&
+                p.audioDevices.every(a => outputs.includes(a.name));
+            if (p.name === presetName || sameOutputs || (p.volumeMatches && p.volumeMatches.includes(presetName))) {
                 if (key === "master-volume") {
-                    p.masterVolume = parseInt(value, 10);
-                    p.masterMute = false;
-                    // update UI
-                    if (window.components.display.masterVolume) {
-                        window.components.display.masterVolume.setValue(p.masterVolume, false);
-                        window.components.display.masterVolume.setMuted(false);
-                    }
-                    const masterVolume = window.components.audioControl.sliders.find(slider => slider.options.id === "master");
-                    if (masterVolume) {
-                        masterVolume.setValue(p.masterVolume, false);
-                        masterVolume.setMuted(false);
+                    const level = Number(value);
+                    if (Number.isFinite(level)) {
+                        p.masterVolume = Math.min(100, Math.max(0, level));
                     }
                 } else if (key === "master-mute") {
                     p.masterMute = value.toLowerCase() === "true";
-                    if (window.components.display.masterVolume) {
-                        window.components.display.masterVolume.setMuted(p.masterMute);
-                    }
-                    const masterVolume = window.components.audioControl.sliders.find(slider => slider.options.id === "master");
-                    if (masterVolume) {
-                        masterVolume.setMuted(p.masterMute);
-                    }
                 }
             }
         }
+        this.renderMasterAudio();
     }
 
 

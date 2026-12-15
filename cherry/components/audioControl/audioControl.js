@@ -1,13 +1,28 @@
 window.components = window.components || {};
 
+// Set to true to restore the per-display volume tab. The master display volume
+// control remains available either way.
+const SHOW_INDIVIDUAL_DISPLAY_VOLUME_PAGE = false;
+
 window.components.audioControl = {
     sliders: [],
 
     loadPage: function () {
         this.populateMasterVolume();
-        this.populateDisplayVolumes();
+        if (SHOW_INDIVIDUAL_DISPLAY_VOLUME_PAGE) {
+            this.populateDisplayVolumes();
+        } else {
+            // The individual display controls are intentionally hidden while
+            // the room uses one master display volume control.
+            document.querySelector('.displays-tab')?.classList.add('hidden');
+            document.querySelector('.displays-audio-controls-wrapper')?.classList.add('hidden');
+            document.querySelector('.microphones-tab')?.classList.add('active-audio-tab');
+            document.querySelector('.displays-tab')?.classList.remove('active-audio-tab');
+            document.querySelector('.microphones-audio-controls-wrapper')?.classList.remove('hidden');
+        }
         this.populateMicrophoneVolumes();
         this.populateAudioGroupings();
+        this.updateAudioControlVisibility();
         this.initPagination();
 
         // Generic tab listeners for all audio tabs
@@ -47,7 +62,8 @@ window.components.audioControl = {
         const MasterVolume = new VolumeSliderClass(document.querySelector('.master-volume-container'), {
             title: "Master Display Volume",
             id: "master",
-            value: 30,
+            value: window.DataService.panel.preset.masterVolume,
+            unmuteOnChange: false,
             onChange: (val) => {
                 console.log("Master volume changed to:", val);
                 window.CommandService.setMasterVolume(val, window.DataService.panel.preset);
@@ -55,7 +71,6 @@ window.components.audioControl = {
                 const masterVolume = window.components.display.masterVolume;
                 if (masterVolume) {
                     masterVolume.setValue(val, false);
-                    masterVolume.setMuted(false);
                 }
 
             },
@@ -76,6 +91,7 @@ window.components.audioControl = {
             }
         });
 
+        MasterVolume.setMuted(window.DataService.panel.preset.masterMute);
         this.sliders.push(MasterVolume);
     },
 
@@ -106,10 +122,10 @@ window.components.audioControl = {
                 id: device.name,
                 value: device.mixlevel,
                 icon: `./assets/${device.icon}.svg` || null,
+                unmuteOnChange: false,
                 onChange: (val) => {
                     console.log(`Volume for ${device.displayname} changed to:`, val);
                     window.CommandService.setMixLevel(val, device, window.DataService.panel.preset);
-                    window.CommandService.setMixMute(false, device, window.DataService.panel.preset);
                 },
                 muteFunction: () => {
                     if (volumeSlider.muteButton.classList.contains("muted")) {
@@ -149,6 +165,7 @@ window.components.audioControl = {
                 onChange: (val) => {
                     console.log(`Volume for ${microphone.displayname} changed to:`, val);
                     window.CommandService.setVolume(val, [microphone]);
+                    // Keep volume changes as an unmute gesture for microphones.
                     window.CommandService.setMixMute(false, microphone, window.DataService.panel.preset);
                 },
                 muteFunction: () => {
@@ -167,6 +184,25 @@ window.components.audioControl = {
             }
         }
 
+    },
+
+    updateAudioControlVisibility: function () {
+        const audioTab = document.querySelector('.audio-control-tab');
+        const audioComponent = document.querySelector('.audio-control-component');
+        const audioTabs = Array.from(document.querySelectorAll('.audio-tabs-container .audio-tab'));
+        const hasAudioPage = audioTabs.some(tab => {
+            if (tab.classList.contains('hidden')) return false;
+
+            const tabClass = Array.from(tab.classList).find(className => className.endsWith('-tab'));
+            if (!tabClass) return false;
+
+            const pageName = tabClass.slice(0, -'-tab'.length);
+            const page = document.querySelector(`.${pageName}-audio-controls-wrapper`);
+            return Boolean(page?.querySelector('.volume-container'));
+        });
+
+        audioTab?.classList.toggle('hidden', !hasAudioPage);
+        audioComponent?.classList.toggle('hidden', !hasAudioPage);
     },
 
     populateAudioGroupings: function () {
@@ -210,14 +246,20 @@ window.components.audioControl = {
                 const independentAudioDevices = window.DataService.panel.preset.independentAudioDevices;
                 const audioDevice = audioDevices.find(d => d.name === device) || independentAudioDevices.find(d => d.name === device);
                 if (audioDevice) {
+                    const isMicrophone = independentAudioDevices.some(d => d.name === audioDevice.name);
                     const volumeSlider = new VolumeSliderClass(controlsDiv, {
                         title: audioDevice.displayname || audioDevice.name || audioDevice,
-                        value: audioDevice.mixlevel || audioDevice.volume || 30,
+                        value: isMicrophone ? (audioDevice.volume ?? 0) : (audioDevice.mixlevel ?? 100),
                         icon: audioDevice.icon ? `./assets/${audioDevice.icon}.svg` : null,
+                        unmuteOnChange: isMicrophone,
                         onChange: (val) => {
                             console.log(`Volume for ${audioDevice.displayname || audioDevice.name || audioDevice} changed to:`, val);
-                            window.CommandService.setMixLevel(val, audioDevice, window.DataService.panel.preset);
-                            window.CommandService.setMixMute(false, audioDevice, window.DataService.panel.preset);
+                            if (isMicrophone) {
+                                window.CommandService.setVolume(val, [audioDevice]);
+                                window.CommandService.setMixMute(false, audioDevice, window.DataService.panel.preset);
+                            } else {
+                                window.CommandService.setMixLevel(val, audioDevice, window.DataService.panel.preset);
+                            }
                         },
                         muteFunction: function () {
                             if (volumeSlider.muteButton.classList.contains("muted")) {
